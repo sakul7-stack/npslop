@@ -1,3 +1,6 @@
+# scraped corpus (regenerate with scraping/wikipedia_ne.py)
+data/
+
 # virtual environment
 env/
 
