@@ -1,5 +1,9 @@
 # data
-data/
+data/*
+!data/ne_wiki_pre2020.jsonl
+!data/ai_generated.jsonl.bak
+!data/seen_pageids.txt
+!data/dataset/
 # venv
 env/
 # models

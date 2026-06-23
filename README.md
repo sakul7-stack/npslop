@@ -23,9 +23,25 @@ Fine-tuned `xlm-roberta-base` on 12,005 samples (6,000 human + 6,005 AI). Early 
 
 ## Dataset
 
-- `data/ne_wiki_pre2020.jsonl` — 6,000 human-written Nepali Wikipedia articles
-- `data/ai_generated.jsonl` — 6,005 AI-generated texts (groq: 3,923, openmodel: 2,010, nara: 72)
-- `data/ai_generated.jsonl.bak` — pre-clean backup
+### Human Articles
+- **`data/ne_wiki_pre2020.jsonl`** (27 MB) — 6,000 human-written Nepali Wikipedia articles scraped from `ne.wikipedia.org`. Each line is a JSON object with `text`, `title`, `pageid`, `revid`, `rev_timestamp`, `char_len`.
+- **`data/seen_pageids.txt`** — tracks which page IDs have been scraped so the scraper is resumable.
+
+### AI-Generated Texts
+- **`data/ai_generated.jsonl`** (26 MB, gitignored) — 6,005 AI-generated Nepali texts covering the same topics as the human articles. Generated via groq, openmodel, and nara APIs. Regenerate with `scraping/regenerate_ai.py`.
+- **`data/ai_generated.jsonl.bak`** (25 MB) — pre-clean backup before removing bluesminds records and duplicates (6,033 records). On the first run, `scraping/clean_ai_jsonl.py` creates this automatically.
+
+### Preprocessed Splits
+- **`data/dataset/`** — train (239), val (51), test (52) JSONL splits with `label` field (0=AI, 1=Human) for direct model training.
+
+### Dataset Structure
+```jsonc
+// Human article (data/ne_wiki_pre2020.jsonl)
+{"source": "ne.wikipedia", "pageid": 102605, "title": "...रेडि फर इट?", "text": "...", "char_len": 4213}
+
+// AI-generated article (data/ai_generated.jsonl)
+{"source": "ai_openmodel", "provider": "openmodel", "source_pageid": 809, "source_title": "चन्द्रगुप्त", "text": "...", "char_len": 680}
+```
 
 ## Colab Notebook
 
