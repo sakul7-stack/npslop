@@ -1,34 +1,27 @@
-"""
-Scrape pre-2020 Nepali Wikipedia article text for the human-text corpus of a
-Nepali AI-text detector.
-
-Why pre-2020: text written before ~2020 predates the wide availability of LLMs,
-so revisions saved before the cutoff are a reliable source of *human-written*
-Nepali prose to use as ground-truth negatives in an AI-text detector.
-
-What it does, for each article in ne.wikipedia.org main namespace:
-  1. find the newest revision saved STRICTLY BEFORE the cutoff (default 2020-01-01)
-  2. render that exact old revision to HTML and strip it to clean plain text
-  3. store one JSON object per line in data/ne_wiki_pre2020.jsonl
-
-The run is resumable: already-scraped page ids are skipped on restart.
-"""
+"""Scrape Nepali Wikipedia articles for human-text corpus."""
 
 import argparse
 import json
 import re
+import sys
 import time
 from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
 
+# cp1252 can't encode Devanagari
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except (AttributeError, ValueError):
+    pass
+
 API = "https://ne.wikipedia.org/w/api.php"
 HEADERS = {
-    "User-Agent": "nepali-text-detector-corpus/0.1 (research; contact: you@example.com)"
+    "User-Agent": "nepali-text-detector-corpus/0.2 (research; contact: you@example.com)"
 }
 
-# Default storage lives in <repo>/data next to the scraping/ folder.
+# paths
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 OUT_FILE = DATA_DIR / "ne_wiki_pre2020.jsonl"
 SEEN_FILE = DATA_DIR / "seen_pageids.txt"
@@ -41,11 +34,11 @@ def make_session():
 
 
 def api_get(session, params, retries=4):
-    """GET the MediaWiki API as JSON with simple backoff on errors."""
+    """GET MediaWiki API as JSON with backoff."""
     params = {**params, "format": "json", "formatversion": "2"}
     for attempt in range(retries):
         try:
-            r = session.get(API, params=params, timeout=30)
+            r = session.get(API, params=params, timeout=60)
             r.raise_for_status()
             return r.json()
         except (requests.RequestException, ValueError) as e:
@@ -55,78 +48,11 @@ def api_get(session, params, retries=4):
     raise RuntimeError(f"API failed after {retries} retries: {params}")
 
 
-def iter_all_pages(session, namespace=0, batch=500):
-    """Yield (pageid, title) for every page in the namespace, paging via apcontinue."""
-    apcontinue = None
-    while True:
-        params = {
-            "action": "query",
-            "list": "allpages",
-            "apnamespace": namespace,
-            "aplimit": batch,
-        }
-        if apcontinue:
-            params["apcontinue"] = apcontinue
-        data = api_get(session, params)
-        for p in data.get("query", {}).get("allpages", []):
-            yield p["pageid"], p["title"]
-        cont = data.get("continue")
-        if not cont:
-            return
-        apcontinue = cont["apcontinue"]
-
-
-def revision_before(session, pageid, cutoff):
-    """
-    Return (revid, timestamp) of the newest revision strictly before `cutoff`,
-    or None if the page had no revision before the cutoff.
-    cutoff is an ISO-8601 string like '2020-01-01T00:00:00Z'.
-    """
-    data = api_get(
-        session,
-        {
-            "action": "query",
-            "prop": "revisions",
-            "pageids": pageid,
-            "rvlimit": 1,
-            "rvdir": "older",      # walk newest -> oldest
-            "rvstart": cutoff,     # ...starting just before the cutoff
-            "rvprop": "ids|timestamp",
-        },
-    )
-    pages = data.get("query", {}).get("pages", [])
-    if not pages:
-        return None
-    revs = pages[0].get("revisions", [])
-    if not revs:
-        return None
-    rev = revs[0]
-    return rev["revid"], rev["timestamp"]
-
-
-def revision_text(session, revid):
-    """Render a specific old revision to HTML and strip it to clean plain text."""
-    data = api_get(
-        session,
-        {
-            "action": "parse",
-            "oldid": revid,
-            "prop": "text",
-            "disablelimitreport": 1,
-            "disableeditsection": 1,
-        },
-    )
-    html = data.get("parse", {}).get("text", "")
-    if not html:
-        return ""
-    return html_to_text(html)
-
-
 def html_to_text(html):
-    """Extract readable prose from rendered Wikipedia HTML."""
+    """Extract readable prose from Wikipedia HTML."""
     soup = BeautifulSoup(html, "html.parser")
 
-    # Drop non-prose furniture: tables, infoboxes, references, nav boxes, etc.
+    # Drop tables, refs, navboxes, infoboxes
     drop_selectors = [
         "table", "style", "sup.reference", "ol.references",
         ".mw-editsection", ".reference", ".navbox", ".infobox",
@@ -136,15 +62,94 @@ def html_to_text(html):
         for el in soup.select(sel):
             el.decompose()
 
-    # Keep only paragraph and list-item text from the article body.
+    # Keep paragraphs and list items
     chunks = [el.get_text(" ", strip=True) for el in soup.select("p, li")]
     text = "\n".join(c for c in chunks if c)
 
-    # Strip leftover citation markers like [१] / [12] and collapse whitespace.
+    # Strip citation markers, collapse whitespace
     text = re.sub(r"\[[\d०-९]+\]", "", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def iter_allpages(session, namespace=0, batch=500):
+    """Yield (pageid, title) for every page in namespace via list API (500/call)."""
+    cont_params = {}
+    while True:
+        params = {
+            "action": "query",
+            "list": "allpages",
+            "apnamespace": namespace,
+            "aplimit": batch,
+        }
+        params.update(cont_params)
+        data = api_get(session, params)
+        for p in data.get("query", {}).get("allpages", []):
+            yield p["pageid"], p["title"]
+        cont = data.get("continue")
+        if not cont:
+            return
+        cont_params = cont
+
+
+def fetch_meta_batch(session, pageids):
+    """Fetch title + latest revid/timestamp for up to 50 pageids."""
+    params = {
+        "action": "query",
+        "pageids": "|".join(str(p) for p in pageids),
+        "prop": "revisions",
+        "rvprop": "ids|timestamp",
+    }
+    data = api_get(session, params)
+    meta = {}
+    for p in data.get("query", {}).get("pages", []):
+        revs = p.get("revisions", [])
+        if not revs:
+            continue
+        meta[p["pageid"]] = {
+            "title": p.get("title", ""),
+            "revid": revs[0].get("revid"),
+            "timestamp": revs[0].get("timestamp", ""),
+        }
+    return meta
+
+
+def fetch_old_revision(session, pageid, cutoff):
+    """Fetch latest revision strictly before cutoff."""
+    params = {
+        "action": "query",
+        "pageids": str(pageid),
+        "prop": "revisions",
+        "rvprop": "ids|timestamp",
+        "rvlimit": 1,
+        "rvdir": "older",
+        "rvstart": cutoff,
+    }
+    data = api_get(session, params)
+    pages = data.get("query", {}).get("pages", [])
+    if not pages:
+        return None
+    revs = pages[0].get("revisions", [])
+    if not revs:
+        return None
+    return {"revid": revs[0]["revid"], "timestamp": revs[0]["timestamp"]}
+
+
+def parse_text(session, oldid):
+    """Render revision to HTML then strip to clean prose."""
+    data = api_get(
+        session,
+        {
+            "action": "parse",
+            "oldid": oldid,
+            "prop": "text",
+            "disablelimitreport": 1,
+            "disableeditsection": 1,
+        },
+    )
+    html = data.get("parse", {}).get("text", "")
+    return html_to_text(html) if html else ""
 
 
 def load_seen():
@@ -153,29 +158,36 @@ def load_seen():
     return set()
 
 
-def scrape(limit=None, cutoff="2020-01-01T00:00:00Z", min_chars=200, delay=0.3):
+def scrape(limit=5000, cutoff="2030-01-01T00:00:00Z", min_chars=200, delay=0.2):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     session = make_session()
     seen = load_seen()
+    print(f"Resuming with {len(seen)} page ids already seen. Target: {limit} new records.")
 
     stored = 0
     out = OUT_FILE.open("a", encoding="utf-8")
     seen_fh = SEEN_FILE.open("a", encoding="utf-8")
-    try:
-        for pageid, title in iter_all_pages(session):
-            if str(pageid) in seen:
-                continue
-            seen.add(str(pageid))
-            seen_fh.write(f"{pageid}\n")
-            seen_fh.flush()
 
-            rev = revision_before(session, pageid, cutoff)
-            time.sleep(delay)
-            if rev is None:
-                continue  # page created after the cutoff -> not human-pre-2020
-            revid, ts = rev
+    def process_batch(pageids):
+        """Fetch metadata + render text for a batch of unseen pageids."""
+        nonlocal stored
+        meta = fetch_meta_batch(session, pageids)
+        for pageid in pageids:
+            m = meta.get(pageid)
+            if not m:
+                continue  # no revision / deleted
+            ts = m["timestamp"]
+            revid = m["revid"]
 
-            text = revision_text(session, revid)
+            # If too recent, find the latest pre-cutoff revision
+            if ts and ts >= cutoff:
+                old = fetch_old_revision(session, pageid, cutoff)
+                if not old:
+                    continue  # page did not exist before cutoff
+                revid = old["revid"]
+                ts = old["timestamp"]
+
+            text = parse_text(session, revid)
             time.sleep(delay)
             if len(text) < min_chars:
                 continue  # too short to be a useful sample
@@ -183,7 +195,7 @@ def scrape(limit=None, cutoff="2020-01-01T00:00:00Z", min_chars=200, delay=0.3):
             record = {
                 "source": "ne.wikipedia",
                 "pageid": pageid,
-                "title": title,
+                "title": m["title"],
                 "revid": revid,
                 "rev_timestamp": ts,
                 "cutoff": cutoff,
@@ -193,27 +205,47 @@ def scrape(limit=None, cutoff="2020-01-01T00:00:00Z", min_chars=200, delay=0.3):
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
             out.flush()
             stored += 1
-            print(f"[{stored}] {title}  ({len(text)} chars, rev {revid} @ {ts})")
-
+            print(f"[{stored}] {m['title']}  ({len(text)} chars, rev {m['revid']} @ {ts})")
             if limit and stored >= limit:
-                break
+                return
+
+    try:
+        batch_ids = []
+        # Phase 1: walk page titles, collect unseen ids
+        for pageid, title in iter_allpages(session):
+            if str(pageid) in seen:
+                continue
+            seen.add(str(pageid))
+            seen_fh.write(f"{pageid}\n")
+            batch_ids.append(pageid)
+
+            # Phase 2: render batch of unseen ids
+            if len(batch_ids) >= 20:
+                seen_fh.flush()
+                process_batch(batch_ids)
+                batch_ids = []
+                if limit and stored >= limit:
+                    return
+
+        if batch_ids:
+            seen_fh.flush()
+            process_batch(batch_ids)
     finally:
         out.close()
         seen_fh.close()
-
-    print(f"\nDone. Stored {stored} new articles -> {OUT_FILE}")
+        print(f"\nDone. Stored {stored} new articles -> {OUT_FILE}")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Scrape pre-2020 Nepali Wikipedia text.")
-    ap.add_argument("--limit", type=int, default=None,
-                    help="stop after storing this many new articles (default: all)")
-    ap.add_argument("--cutoff", default="2020-01-01T00:00:00Z",
-                    help="ISO timestamp; keep newest revision strictly before this")
+    ap = argparse.ArgumentParser(description="Scrape pre-2030 Nepali Wikipedia text.")
+    ap.add_argument("--limit", type=int, default=5000,
+                    help="stop after storing this many NEW articles (default 5000)")
+    ap.add_argument("--cutoff", default="2030-01-01T00:00:00Z",
+                    help="ISO timestamp; keep current revision strictly before this")
     ap.add_argument("--min-chars", type=int, default=200,
                     help="skip articles shorter than this many characters")
-    ap.add_argument("--delay", type=float, default=0.3,
-                    help="seconds to sleep between API calls (be polite)")
+    ap.add_argument("--delay", type=float, default=0.2,
+                    help="seconds to sleep between batches (be polite)")
     args = ap.parse_args()
     scrape(limit=args.limit, cutoff=args.cutoff,
            min_chars=args.min_chars, delay=args.delay)

@@ -1,19 +1,23 @@
-# scraped corpus (regenerate with scraping/wikipedia_ne.py)
+# data
 data/
-
-# virtual environment
+# venv
 env/
-
-# python cache
+# models
+models/
+# logs
+logs/
+# cache
 __pycache__/
 *.pyc
-
-# vscode
+# editor
 .vscode/
-
-# jupyter
 .ipynb_checkpoints/
-
-# OS files
+# keys
+.env
+*.env
+scraping/api_keys.py
+# nested project copy
+npslop/
+# os
 .DS_Store
 Thumbs.db
